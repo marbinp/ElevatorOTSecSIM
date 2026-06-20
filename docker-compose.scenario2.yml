@@ -1,0 +1,155 @@
+version: "3.9"
+
+# ─── NETWORKS ────────────────────────────────────────────────────────────────
+# ics_internal : PLC + HMI only — no external access
+# dmz          : HMI + assessment + dashboard — limited exposure
+# mgmt         : firewall management only
+networks:
+  ics_internal:
+    driver: bridge
+    internal: true          # no routing to host or internet
+    ipam:
+      config:
+        - subnet: 10.30.1.0/24
+          gateway: 10.30.1.1
+
+  dmz:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.30.2.0/24
+          gateway: 10.30.2.1
+
+volumes:
+  reports_s2:
+  mysql_data_s2:
+
+services:
+
+  # ── PLC: internal network ONLY — not reachable from DMZ ──────────────────
+  plc-simulator:
+    build: ./plc-simulator
+    container_name: plc_elevator_s2
+    hostname: plc-controller-secured
+    networks:
+      ics_internal:
+        ipv4_address: 10.30.1.10
+    # NO ports: mapping — port 502 never exposed to host or DMZ
+    environment:
+      - PYTHONUNBUFFERED=1
+    restart: unless-stopped
+
+  # ── MySQL: internal network ONLY ─────────────────────────────────────────
+  mysql-db:
+    image: mysql:8.0
+    container_name: mysql_ics_s2
+    networks:
+      ics_internal:
+        ipv4_address: 10.30.1.30
+    # NO ports: mapping — 3306 never reachable from DMZ
+    environment:
+      - MYSQL_ROOT_PASSWORD=R00t!ICS#2024$Secure
+      - MYSQL_DATABASE=elevator_db
+      - MYSQL_USER=elevator_user
+      - MYSQL_PASSWORD=Elev@t0r_S3cure#99
+    volumes:
+      - mysql_data_s2:/var/lib/mysql
+      - ./mysql-init:/docker-entrypoint-initdb.d
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ── SNMP: internal network ONLY, SNMPv3-style restriction ────────────────
+  snmp-plc:
+    image: polinux/snmpd
+    container_name: snmp_ics_s2
+    networks:
+      ics_internal:
+        ipv4_address: 10.30.1.11
+    # NO ports: mapping — 161/udp not exposed to DMZ
+    command: >
+      sh -c "printf 'rocommunity public 10.30.1.10/32\nsysDescr SimuPLC ELV-7000 Secured\nsysLocation Building A - Secured\nagentAddress udp:161\n' > /etc/snmp/snmpd.conf && snmpd -f -Lo -c /etc/snmp/snmpd.conf"
+    restart: unless-stopped
+
+  # ── HMI: bridges internal ↔ DMZ — the ONLY path into ICS network ─────────
+  hmi-web:
+    build:
+      context: ./hmi-web
+      dockerfile: Dockerfile.secured       # uses hardened app_secured.py
+    container_name: hmi_web_s2
+    hostname: hmi-controller-secured
+    networks:
+      ics_internal:
+        ipv4_address: 10.30.1.20
+      dmz:
+        ipv4_address: 10.30.2.20
+    ports:
+      - "8081:443"                         # HTTPS only
+    environment:
+      - PLC_HOST=10.30.1.10
+      - PLC_PORT=502
+      - DB_HOST=10.30.1.30
+      - DB_USER=elevator_user
+      - DB_PASS=Elev@t0r_S3cure#99
+      - SECURED=true
+      - SECRET_KEY=Xk9#mP2$vL7nQ4@wR8jY
+      - ADMIN_PASS=Adm1n!Secure#2024
+      - OPERATOR_PASS=0p3r@tor$2024!
+    depends_on:
+      - plc-simulator
+      - mysql-db
+    restart: unless-stopped
+
+  # ── FIREWALL: host-level iptables on DMZ gateway ─────────────────────────
+  firewall:
+    build: ./firewall
+    container_name: ics_firewall_s2
+    hostname: ics-firewall
+    networks:
+      dmz:
+        ipv4_address: 10.30.2.254
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    restart: unless-stopped
+
+  # ── ASSESSMENT: DMZ only — cannot reach PLC/MySQL/SNMP directly ──────────
+  assessment:
+    build: ./assessment
+    container_name: ics_assessment_s2
+    networks:
+      dmz:
+        ipv4_address: 10.30.2.100
+    environment:
+      - SCENARIO=secured
+      - TARGET_HOST=10.30.2.20     # can only reach HMI in DMZ
+      - HMI_HOST=10.30.2.20
+      - HMI_PORT=443               # secured HMI runs HTTPS on 443
+      - HMI_HTTPS=true             # tell assessment to probe via HTTPS
+      - DB_HOST=10.30.1.30         # unreachable — on internal net
+      - SNMP_HOST=10.30.1.11       # unreachable — on internal net
+      - REPORT_DIR=/reports
+      - WAIT_SECONDS=30
+    volumes:
+      - reports_s2:/reports
+    depends_on:
+      - hmi-web
+      - firewall
+    restart: "no"
+
+  # ── DASHBOARD ─────────────────────────────────────────────────────────────
+  dashboard:
+    image: nginx:alpine
+    container_name: ics_dashboard_s2
+    networks:
+      dmz:
+        ipv4_address: 10.30.2.200
+    ports:
+      - "9091:80"
+    volumes:
+      - reports_s2:/usr/share/nginx/html:ro
+      - ./configs/nginx-s2.conf:/etc/nginx/conf.d/default.conf:ro
+    restart: unless-stopped

@@ -1,0 +1,117 @@
+version: "3.9"
+
+networks:
+  ics_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.20.0.0/24
+          gateway: 10.20.0.1
+
+volumes:
+  reports_s1:
+  mysql_data_s1:
+
+services:
+
+  plc-simulator:
+    build: ./plc-simulator
+    container_name: plc_elevator_s1
+    hostname: plc-controller
+    networks:
+      ics_net:
+        ipv4_address: 10.20.0.10
+    ports:
+      - "502:502"
+    environment:
+      - PYTHONUNBUFFERED=1
+    restart: unless-stopped
+
+  hmi-web:
+    build: ./hmi-web
+    container_name: hmi_web_s1
+    hostname: hmi-controller
+    networks:
+      ics_net:
+        ipv4_address: 10.20.0.20
+    ports:
+      - "8080:80"
+    environment:
+      - PLC_HOST=plc-simulator
+      - PLC_PORT=502
+      - DB_HOST=mysql-db
+      - DB_USER=elevator_user
+      - DB_PASS=elevator_pass
+    depends_on:
+      - plc-simulator
+    restart: unless-stopped
+
+  mysql-db:
+    image: mysql:8.0
+    container_name: mysql_ics_s1
+    networks:
+      ics_net:
+        ipv4_address: 10.20.0.30
+    ports:
+      - "3306:3306"
+    environment:
+      - MYSQL_ROOT_PASSWORD=root_ics_2024
+      - MYSQL_DATABASE=elevator_db
+      - MYSQL_USER=elevator_user
+      - MYSQL_PASSWORD=elevator_pass
+    volumes:
+      - mysql_data_s1:/var/lib/mysql
+      - ./mysql-init:/docker-entrypoint-initdb.d
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  snmp-plc:
+    image: polinux/snmpd
+    container_name: snmp_ics_s1
+    networks:
+      ics_net:
+        ipv4_address: 10.20.0.11
+    ports:
+      - "161:161/udp"
+    command: >
+      sh -c "printf 'rocommunity public default\nrocommunity6 public default\nrwcommunity private default\nsysDescr SimuPLC ELV-7000 Elevator Controller v2.14\nsysLocation Building A - Elevator Shaft 1\nsysContact ics-admin@simuplc.local\nagentAddress udp:161\n' > /etc/snmp/snmpd.conf && snmpd -f -Lo -c /etc/snmp/snmpd.conf"
+    restart: unless-stopped
+
+  assessment:
+    build: ./assessment
+    container_name: ics_assessment_s1
+    networks:
+      ics_net:
+        ipv4_address: 10.20.0.100
+    environment:
+      - SCENARIO=unsecured
+      - TARGET_HOST=plc-simulator
+      - HMI_HOST=hmi-web
+      - DB_HOST=mysql-db
+      - SNMP_HOST=snmp-plc
+      - REPORT_DIR=/reports
+      - WAIT_SECONDS=25
+    volumes:
+      - reports_s1:/reports
+    depends_on:
+      - plc-simulator
+      - hmi-web
+      - mysql-db
+    restart: "no"
+
+  dashboard:
+    image: nginx:alpine
+    container_name: ics_dashboard_s1
+    networks:
+      ics_net:
+        ipv4_address: 10.20.0.200
+    ports:
+      - "9090:80"
+    volumes:
+      - reports_s1:/usr/share/nginx/html:ro
+      - ./configs/nginx-s1.conf:/etc/nginx/conf.d/default.conf:ro
+    restart: unless-stopped
